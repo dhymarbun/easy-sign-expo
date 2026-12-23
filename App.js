@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, AppState, Image, PanResponder, Platform, SafeAreaView, ScrollView, StatusBar,
+  ActivityIndicator, Alert, AppState, BackHandler, Image, PanResponder, Platform, SafeAreaView, ScrollView, StatusBar,
   StyleSheet, Text, TouchableOpacity, View, useWindowDimensions,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -12,10 +12,14 @@ import * as ScreenCapture from 'expo-screen-capture';
 import * as SecureStore from 'expo-secure-store';
 import * as Sharing from 'expo-sharing';
 import * as ImageManipulator from 'expo-image-manipulator';
+import * as ImagePicker from 'expo-image-picker';
 import Pdf from 'react-native-pdf';
 import SignatureScreen from 'react-native-signature-canvas';
 import { WebView } from 'react-native-webview';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, degrees } from 'pdf-lib';
+import {
+  DEFAULT_SIG_WIDTH, REMOVE_PAPER_SOURCE, clamp, clampPlacement, getDrawOptions, getVisualPageSize,
+} from './signing';
 
 const STORE_KEY = 'easy-sign-signature-png-base64';
 const PIN_KEY = 'easy-sign-pin-record-v1';
@@ -27,12 +31,14 @@ const BLUE = '#0B5FA5';
 const DANGER = '#B3261E';
 // Android edge-to-edge draws the app under the status bar; push content below it.
 const TOP_INSET = Platform.OS === 'android' ? (StatusBar.currentHeight || 0) : 0;
+// ...and above the navigation bar (48dp is the tallest one, with three buttons).
+const BOTTOM_INSET = Platform.OS === 'android' ? 48 : 0;
 const MAX_SIGNATURE_SIDE = 1600;
-const DEFAULT_SIG_WIDTH = 0.28;
+const TOUCH_SLOP = 24; // extra grab area around the signature, for less steady hands
+const NUDGE = 0.02; // one arrow press, as a fraction of the page
 
 // ---------------------------------------------------------------- helpers
 
-const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 const stripDataUrl = (v) => String(v || '').replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '');
 
 // Read width/height from the PNG header (first 24 bytes) without decoding the image.
@@ -69,23 +75,13 @@ function guessImageMime(value) {
   return 'image/png';
 }
 
-// Keeps the signature fully inside the page. x/y are the signature CENTER as page fractions.
-function clampPlacement(p, pageRect, aspect) {
-  if (!p) return p;
-  const width = clamp(p.width || DEFAULT_SIG_WIDTH, 0.08, 0.8);
-  if (!pageRect || !pageRect.width || !pageRect.height) return { ...p, width };
-  const halfW = Math.min(0.5, width / 2);
-  const heightFrac = (width * pageRect.width) / Math.max(aspect || 1, 0.05) / pageRect.height;
-  const halfH = Math.min(0.5, heightFrac / 2);
-  return { ...p, width, x: clamp(p.x, halfW, 1 - halfW), y: clamp(p.y, halfH, 1 - halfH) };
-}
-
-// Hidden-WebView canvas job: decode image, keep alpha, downscale, trim transparent margins, re-encode PNG.
+// Hidden-WebView canvas job: decode image, downscale, make photo paper transparent, trim transparent margins, re-encode PNG.
 // (expo-image-manipulator goes through Glide on Android and drops the alpha channel.)
 function buildImageProcessorHtml(dataUri, maxSide) {
   return `<!DOCTYPE html>
 <html><head><meta name="viewport" content="width=device-width, initial-scale=1" /></head>
 <body><script>
+${REMOVE_PAPER_SOURCE}
 (function () {
   function post(payload) {
     if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage(JSON.stringify(payload));
@@ -95,7 +91,7 @@ function buildImageProcessorHtml(dataUri, maxSide) {
     try {
       var sw = image.naturalWidth || image.width;
       var sh = image.naturalHeight || image.height;
-      if (!sw || !sh) { post({ ok: false, error: 'The selected image has no size.' }); return; }
+      if (!sw || !sh) { post({ ok: false, error: 'Gambar ini tidak bisa dibaca. Silakan pilih gambar lain.' }); return; }
       var scale = Math.min(1, ${maxSide} / Math.max(sw, sh));
       var w = Math.max(1, Math.round(sw * scale));
       var h = Math.max(1, Math.round(sh * scale));
@@ -106,7 +102,10 @@ function buildImageProcessorHtml(dataUri, maxSide) {
       ctx.imageSmoothingQuality = 'high';
       ctx.clearRect(0, 0, w, h);
       ctx.drawImage(image, 0, 0, w, h);
-      var px = ctx.getImageData(0, 0, w, h).data;
+      var pixels = ctx.getImageData(0, 0, w, h);
+      var px = pixels.data;
+      removePaper(px, w, h);
+      ctx.putImageData(pixels, 0, 0);
       var left = w, top = h, right = -1, bottom = -1;
       for (var y = 0; y < h; y += 1) {
         for (var x = 0; x < w; x += 1) {
@@ -119,7 +118,7 @@ function buildImageProcessorHtml(dataUri, maxSide) {
         }
       }
       if (right < left || bottom < top) {
-        post({ ok: false, error: 'The selected image is empty or fully transparent.' });
+        post({ ok: false, error: 'Tanda tangan tidak ditemukan di foto ini. Gunakan foto yang jelas, dengan tinta gelap di kertas putih.' });
         return;
       }
       var pad = Math.max(1, Math.round(Math.min(w, h) * 0.01));
@@ -136,7 +135,7 @@ function buildImageProcessorHtml(dataUri, maxSide) {
     }
   };
   image.onerror = function () {
-    post({ ok: false, error: 'This image format is not supported. Please choose a PNG image.' });
+    post({ ok: false, error: 'Gambar ini tidak bisa dibuka. Silakan pilih gambar lain.' });
   };
   image.src = ${JSON.stringify(dataUri)};
 })();
@@ -152,7 +151,7 @@ function ImageImportProcessor({ source, onDone, onError }) {
     cb(value);
   };
   return (
-    <View pointerEvents="none" style={styles.hiddenProcessor}>
+    <View pointerEvents="none" importantForAccessibility="no-hide-descendants" style={styles.hiddenProcessor}>
       <WebView
         originWhitelist={['*']}
         source={{ html }}
@@ -163,10 +162,10 @@ function ImageImportProcessor({ source, onDone, onError }) {
           let payload = null;
           try { payload = JSON.parse(e.nativeEvent.data); } catch (_) { /* ignore */ }
           if (payload && payload.ok && payload.base64) finish(onDone, payload);
-          else finish(onError, (payload && payload.error) || 'Could not process the selected image.');
+          else finish(onError, (payload && payload.error) || 'Gambar ini tidak bisa diproses. Silakan pilih gambar lain.');
         }}
-        onError={() => finish(onError, 'Could not load the selected image.')}
-        onHttpError={() => finish(onError, 'Could not load the selected image.')}
+        onError={() => finish(onError, 'Gambar ini tidak bisa dibuka. Silakan pilih gambar lain.')}
+        onHttpError={() => finish(onError, 'Gambar ini tidak bisa dibuka. Silakan pilih gambar lain.')}
       />
     </View>
   );
@@ -315,9 +314,9 @@ async function deleteSignedPdfsFromCache() {
 
 // ---------------------------------------------------------------- shared UI
 
-function Button({ title, onPress, secondary = false, disabled = false }) {
+function Button({ title, onPress, secondary = false, disabled = false, accessibilityLabel }) {
   return (
-    <TouchableOpacity accessibilityRole="button" activeOpacity={0.8} disabled={disabled} onPress={onPress}
+    <TouchableOpacity accessibilityRole="button" accessibilityLabel={accessibilityLabel || title} activeOpacity={0.8} disabled={disabled} onPress={onPress}
       style={[styles.button, secondary && styles.secondaryButton, disabled && styles.disabledButton]}>
       <Text style={[styles.buttonText, secondary && styles.secondaryButtonText]}>{title}</Text>
     </TouchableOpacity>
@@ -325,21 +324,28 @@ function Button({ title, onPress, secondary = false, disabled = false }) {
 }
 
 function ScreenHeader({ title, onBack }) {
+  // The phone's own back button does the same as "Kembali" instead of closing the app.
+  useEffect(() => {
+    if (!onBack) return undefined;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => { onBack(); return true; });
+    return () => subscription.remove();
+  }, [onBack]);
   return (
     <View style={styles.header}>
+      <StatusBar barStyle="dark-content" backgroundColor="#F7F9FC" />
       {onBack ? (
         <TouchableOpacity
           accessibilityRole="button"
-          accessibilityLabel="Go back"
+          accessibilityLabel="Kembali"
           activeOpacity={0.7}
           hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
           onPress={onBack}
           style={styles.back}
         >
-          <Text style={styles.backText}>‹ Back</Text>
+          <Text style={styles.backText}>‹ Kembali</Text>
         </TouchableOpacity>
       ) : null}
-      <Text style={styles.headerTitle} numberOfLines={1}>{title}</Text>
+      <Text accessibilityRole="header" style={styles.headerTitle} numberOfLines={2}>{title}</Text>
     </View>
   );
 }
@@ -353,16 +359,16 @@ function StartupScreen({ error, onRetry }) {
       <View style={styles.startupBody}>
         {error ? (
           <>
-            <Text style={styles.startupTitle}>Easy Sign could not start</Text>
+            <Text style={styles.startupTitle}>Easy Sign tidak bisa dibuka</Text>
             <Text style={styles.startupText}>{error}</Text>
             <View style={styles.startupButton}>
-              <Button title="Try again" onPress={onRetry} />
+              <Button title="Coba lagi" onPress={onRetry} />
             </View>
           </>
         ) : (
           <>
             <ActivityIndicator size="large" color={BLUE} />
-            <Text style={styles.startupText}>Opening Easy Sign…</Text>
+            <Text style={styles.startupText}>Membuka Easy Sign…</Text>
           </>
         )}
       </View>
@@ -410,18 +416,18 @@ function PinPad({ value, onChange, onComplete, error, busy = false, disabled = f
 
   return (
     <View style={styles.pinPad}>
-      <View style={styles.pinDots} accessible accessibilityLabel={`${filled} of ${PIN_LENGTH} digits entered`}>
+      <View style={styles.pinDots} accessible accessibilityLabel={`${filled} dari ${PIN_LENGTH} angka sudah diisi`}>
         {Array.from({ length: PIN_LENGTH }).map((_, index) => (
           <View key={index} style={[styles.pinDot, index < filled && styles.pinDotFilled]} />
         ))}
       </View>
-      <Text style={styles.pinError}>{error || ' '}</Text>
+      <Text accessibilityLiveRegion="polite" style={styles.pinError}>{error || ' '}</Text>
       <View style={styles.keypad}>
         {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
           <PinKey
             key={digit}
             label={digit}
-            accessibilityLabel={`Number ${digit}`}
+            accessibilityLabel={`Angka ${digit}`}
             onPress={() => press(digit)}
             disabled={locked}
           />
@@ -429,13 +435,13 @@ function PinPad({ value, onChange, onComplete, error, busy = false, disabled = f
         <View style={styles.pinKeySpacer} />
         <PinKey
           label="0"
-          accessibilityLabel="Number 0"
+          accessibilityLabel="Angka 0"
           onPress={() => press('0')}
           disabled={locked}
         />
         <PinKey
-          label="Delete"
-          accessibilityLabel="Delete last digit"
+          label="Hapus"
+          accessibilityLabel="Hapus angka terakhir"
           onPress={remove}
           disabled={locked || filled === 0}
           style={styles.pinKeyDelete}
@@ -458,7 +464,7 @@ function PinSetup({ title, intro, onCancel, onDone }) {
     if (step === 'first') {
       if (isWeakPin(pin)) {
         setValue('');
-        setError('That PIN is too easy to guess. Please choose a different one.');
+        setError('PIN itu terlalu mudah ditebak. Silakan pilih PIN lain.');
         return;
       }
       setFirst(pin);
@@ -471,7 +477,7 @@ function PinSetup({ title, intro, onCancel, onDone }) {
       setFirst('');
       setValue('');
       setStep('first');
-      setError('The two PINs did not match. Please start again.');
+      setError('Kedua PIN tidak sama. Silakan ulangi dari awal.');
       return;
     }
     setBusy(true);
@@ -482,8 +488,8 @@ function PinSetup({ title, intro, onCancel, onDone }) {
       setFirst('');
       setValue('');
       setStep('first');
-      setError('The PIN could not be saved. Please try again.');
-      Alert.alert('Could not save PIN', 'The PIN could not be saved on this phone. Please try again.');
+      setError('PIN tidak bisa disimpan. Silakan coba lagi.');
+      Alert.alert('PIN tidak tersimpan', 'PIN tidak bisa disimpan di ponsel ini. Silakan coba lagi.');
     }
   };
 
@@ -492,7 +498,7 @@ function PinSetup({ title, intro, onCancel, onDone }) {
       <ScreenHeader title={title} onBack={busy ? undefined : onCancel} />
       <ScrollView contentContainerStyle={styles.pinScreen} keyboardShouldPersistTaps="handled">
         <Text style={styles.pinIntro}>
-          {step === 'first' ? intro : 'Enter the same PIN again to confirm.'}
+          {step === 'first' ? intro : 'Masukkan PIN yang sama sekali lagi.'}
         </Text>
         <PinPad
           value={value}
@@ -522,16 +528,16 @@ function LockScreen({ record, onUnlock, onResetPin, onErase }) {
       const result = await onUnlock(pin);
       if (!result || !result.ok) {
         setValue('');
-        if (result?.reason === 'locked') setError('Too many wrong tries. Please wait.');
-        else if (result?.reason === 'error') setError('Something went wrong. Please try again.');
+        if (result?.reason === 'locked') setError('Terlalu banyak salah. Mohon tunggu.');
+        else if (result?.reason === 'error') setError('Terjadi kesalahan. Silakan coba lagi.');
         else {
           const left = Math.max(0, MAX_PIN_ATTEMPTS - (result?.record?.failedAttempts || 0));
-          setError(left > 0 ? `Wrong PIN. ${left} ${left === 1 ? 'try' : 'tries'} left.` : 'Too many wrong tries. Please wait.');
+          setError(left > 0 ? `PIN salah. Sisa ${left} kali percobaan.` : 'Terlalu banyak salah. Mohon tunggu.');
         }
       }
     } catch (_) {
       setValue('');
-      setError('Something went wrong. Please try again.');
+      setError('Terjadi kesalahan. Silakan coba lagi.');
     } finally {
       setBusy(false);
     }
@@ -539,22 +545,22 @@ function LockScreen({ record, onUnlock, onResetPin, onErase }) {
 
   const confirmErase = () => {
     Alert.alert(
-      'Erase everything?',
-      'This deletes your saved signature. Documents you already shared are not affected. The app will go back to the start, and the PIN will be turned off. This cannot be undone.',
+      'Hapus semuanya?',
+      'Tanda tangan yang tersimpan akan dihapus. Dokumen yang sudah dibagikan tetap aman. Aplikasi kembali ke awal dan PIN dimatikan. Ini tidak bisa dibatalkan.',
       [
-        { text: 'Keep my data', style: 'cancel' },
-        { text: 'Erase everything', style: 'destructive', onPress: () => { onErase(); } },
+        { text: 'Jangan hapus', style: 'cancel' },
+        { text: 'Hapus semuanya', style: 'destructive', onPress: () => { onErase(); } },
       ],
     );
   };
 
   const offerErase = (message) => {
     Alert.alert(
-      'Erase app data?',
-      `${message ? `${message}\n\n` : ''}This deletes your saved signature. Documents you already shared are not affected.`,
+      'Hapus data aplikasi?',
+      `${message ? `${message}\n\n` : ''}Tanda tangan yang tersimpan akan dihapus. Dokumen yang sudah dibagikan tetap aman.`,
       [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Continue', style: 'destructive', onPress: confirmErase },
+        { text: 'Batal', style: 'cancel' },
+        { text: 'Lanjutkan', style: 'destructive', onPress: confirmErase },
       ],
     );
   };
@@ -567,38 +573,38 @@ function LockScreen({ record, onUnlock, onResetPin, onErase }) {
       level = await LocalAuthentication.getEnrolledLevelAsync();
     } catch (_) {
       setBusy(false);
-      offerErase('Your phone screen lock could not be checked.');
+      offerErase('Kunci layar ponsel tidak bisa diperiksa.');
       return;
     }
     if (level === LocalAuthentication.SecurityLevel.NONE) {
       setBusy(false);
-      offerErase('This phone has no screen lock set up.');
+      offerErase('Ponsel ini belum memakai kunci layar.');
       return;
     }
     try {
       const result = await LocalAuthentication.authenticateAsync({
-        promptMessage: 'Use your phone screen lock',
-        promptSubtitle: 'Confirm it is you',
-        cancelLabel: 'Cancel',
+        promptMessage: 'Gunakan kunci layar ponsel',
+        promptSubtitle: 'Pastikan ini memang Anda',
+        cancelLabel: 'Batal',
         disableDeviceFallback: false,
       });
       setBusy(false);
       if (result?.success) setMode('reset');
-      else offerErase('Your phone screen lock was not confirmed.');
+      else offerErase('Kunci layar ponsel tidak berhasil dibuka.');
     } catch (_) {
       setBusy(false);
-      offerErase('Your phone screen lock could not be checked.');
+      offerErase('Kunci layar ponsel tidak bisa diperiksa.');
     }
   };
 
   const forgotPin = () => {
     Alert.alert(
-      'Forgot your PIN?',
-      'You can use your phone screen lock to set a new PIN. If that does not work, the only other way is to erase the app data.',
+      'Lupa PIN?',
+      'Anda bisa memakai kunci layar ponsel untuk membuat PIN baru. Jika tidak berhasil, satu-satunya cara lain adalah menghapus data aplikasi.',
       [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Use screen lock', onPress: useDeviceLock },
-        { text: 'Erase app data', style: 'destructive', onPress: () => offerErase('') },
+        { text: 'Batal', style: 'cancel' },
+        { text: 'Pakai kunci layar', onPress: useDeviceLock },
+        { text: 'Hapus data aplikasi', style: 'destructive', onPress: () => offerErase('') },
       ],
     );
   };
@@ -606,8 +612,8 @@ function LockScreen({ record, onUnlock, onResetPin, onErase }) {
   if (mode === 'reset') {
     return (
       <PinSetup
-        title="New PIN"
-        intro={`Choose a new ${PIN_LENGTH}-digit PIN. You will need it every time you open the app.`}
+        title="PIN baru"
+        intro={`Pilih PIN baru, ${PIN_LENGTH} angka. PIN ini diminta setiap kali aplikasi dibuka.`}
         onCancel={() => { setMode('pin'); setValue(''); setError(''); }}
         onDone={async (pin) => { await onResetPin(pin); }}
       />
@@ -619,10 +625,10 @@ function LockScreen({ record, onUnlock, onResetPin, onErase }) {
       <StatusBar barStyle="dark-content" backgroundColor="#F7F9FC" />
       <ScrollView contentContainerStyle={styles.lockBody} keyboardShouldPersistTaps="handled">
         <View style={styles.lockBadge}><Text style={styles.lockBadgeText}>🔒</Text></View>
-        <Text style={styles.lockTitle}>Easy Sign is locked</Text>
-        <Text style={styles.lockSubtitle}>{lockedOut ? 'Too many wrong tries.' : 'Enter your PIN to open.'}</Text>
+        <Text style={styles.lockTitle}>Easy Sign terkunci</Text>
+        <Text style={styles.lockSubtitle}>{lockedOut ? 'Terlalu banyak salah.' : 'Masukkan PIN untuk membuka.'}</Text>
         {lockedOut ? (
-          <Text style={styles.lockCountdown}>Try again in {formatCountdown(remaining)}</Text>
+          <Text style={styles.lockCountdown}>Coba lagi dalam {formatCountdown(remaining)}</Text>
         ) : (
           <PinPad
             value={value}
@@ -635,14 +641,14 @@ function LockScreen({ record, onUnlock, onResetPin, onErase }) {
         {busy ? <ActivityIndicator size="large" color={BLUE} style={styles.lockSpinner} /> : null}
         <TouchableOpacity
           accessibilityRole="button"
-          accessibilityLabel="Forgot PIN"
+          accessibilityLabel="Lupa PIN"
           activeOpacity={0.7}
           disabled={busy}
           hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
           onPress={forgotPin}
           style={styles.forgotButton}
         >
-          <Text style={styles.forgotText}>Forgot PIN?</Text>
+          <Text style={styles.forgotText}>Lupa PIN?</Text>
         </TouchableOpacity>
       </ScrollView>
     </SafeAreaView>
@@ -671,11 +677,11 @@ function SecurityScreen({ record, onBack, onVerifyCurrent, onEnablePin, onChange
       const result = await onVerifyCurrent(pin);
       setValue('');
       if (!result || !result.ok) {
-        if (result?.reason === 'locked') setError('Too many wrong tries. Please wait.');
-        else if (result?.reason === 'error') setError('Something went wrong. Please try again.');
+        if (result?.reason === 'locked') setError('Terlalu banyak salah. Mohon tunggu.');
+        else if (result?.reason === 'error') setError('Terjadi kesalahan. Silakan coba lagi.');
         else {
           const left = Math.max(0, MAX_PIN_ATTEMPTS - (result?.record?.failedAttempts || 0));
-          setError(left > 0 ? `Wrong PIN. ${left} ${left === 1 ? 'try' : 'tries'} left.` : 'Too many wrong tries. Please wait.');
+          setError(left > 0 ? `PIN salah. Sisa ${left} kali percobaan.` : 'Terlalu banyak salah. Mohon tunggu.');
         }
         return;
       }
@@ -687,13 +693,13 @@ function SecurityScreen({ record, onBack, onVerifyCurrent, onEnablePin, onChange
           await onDisablePin();
           setMode('menu');
         } catch (_) {
-          setError('Could not turn off the PIN. Please try again.');
-          Alert.alert('Could not turn off PIN lock', 'Please try again.');
+          setError('PIN tidak bisa dimatikan. Silakan coba lagi.');
+          Alert.alert('Kunci PIN tidak bisa dimatikan', 'Silakan coba lagi.');
         }
       }
     } catch (_) {
       setValue('');
-      setError('Something went wrong. Please try again.');
+      setError('Terjadi kesalahan. Silakan coba lagi.');
     } finally {
       setBusy(false);
     }
@@ -702,8 +708,8 @@ function SecurityScreen({ record, onBack, onVerifyCurrent, onEnablePin, onChange
   if (mode === 'enable') {
     return (
       <PinSetup
-        title="Turn on PIN lock"
-        intro={`Choose a ${PIN_LENGTH}-digit PIN. You will need it every time you open the app.`}
+        title="Nyalakan kunci PIN"
+        intro={`Pilih PIN, ${PIN_LENGTH} angka. PIN ini diminta setiap kali aplikasi dibuka.`}
         onCancel={() => resetPrompt('menu')}
         onDone={async (pin) => { await onEnablePin(pin); setMode('menu'); }}
       />
@@ -713,8 +719,8 @@ function SecurityScreen({ record, onBack, onVerifyCurrent, onEnablePin, onChange
   if (mode === 'newPin') {
     return (
       <PinSetup
-        title="New PIN"
-        intro={`Choose a new ${PIN_LENGTH}-digit PIN. You will need it every time you open the app.`}
+        title="PIN baru"
+        intro={`Pilih PIN baru, ${PIN_LENGTH} angka. PIN ini diminta setiap kali aplikasi dibuka.`}
         onCancel={() => resetPrompt('menu')}
         onDone={async (pin) => { await onChangePin(pin); setMode('menu'); }}
       />
@@ -724,15 +730,15 @@ function SecurityScreen({ record, onBack, onVerifyCurrent, onEnablePin, onChange
   if (mode === 'currentChange' || mode === 'currentDisable') {
     return (
       <SafeAreaView style={styles.safe}>
-        <ScreenHeader title="Enter current PIN" onBack={() => resetPrompt('menu')} />
+        <ScreenHeader title="PIN saat ini" onBack={() => resetPrompt('menu')} />
         <ScrollView contentContainerStyle={styles.pinScreen} keyboardShouldPersistTaps="handled">
           <Text style={styles.pinIntro}>
             {mode === 'currentChange'
-              ? 'Enter your current PIN to change it.'
-              : 'Enter your current PIN to turn off the lock.'}
+              ? 'Masukkan PIN saat ini untuk menggantinya.'
+              : 'Masukkan PIN saat ini untuk mematikan kunci.'}
           </Text>
           {lockedOut ? (
-            <Text style={styles.lockCountdown}>Try again in {formatCountdown(remaining)}</Text>
+            <Text style={styles.lockCountdown}>Coba lagi dalam {formatCountdown(remaining)}</Text>
           ) : (
             <PinPad
               value={value}
@@ -750,24 +756,24 @@ function SecurityScreen({ record, onBack, onVerifyCurrent, onEnablePin, onChange
 
   return (
     <SafeAreaView style={styles.safe}>
-      <ScreenHeader title="Security" onBack={onBack} />
+      <ScreenHeader title="Keamanan" onBack={onBack} />
       <ScrollView contentContainerStyle={styles.setupContent}>
         <View style={[styles.securityStatus, pinOn ? styles.securityStatusOn : styles.securityStatusOff]}>
-          <Text style={styles.securityStatusText}>{pinOn ? 'PIN lock is on' : 'PIN lock is off'}</Text>
+          <Text style={styles.securityStatusText}>{pinOn ? 'Kunci PIN menyala' : 'Kunci PIN mati'}</Text>
           <Text style={styles.securityStatusSub}>
-            {pinOn ? 'A PIN is needed to open Easy Sign.' : 'Anyone who opens the app can see your signature.'}
+            {pinOn ? 'PIN diperlukan untuk membuka Easy Sign.' : 'Siapa pun yang membuka aplikasi ini bisa melihat tanda tangan Anda.'}
           </Text>
         </View>
         {pinOn ? (
           <>
-            <Button title="Change my PIN" onPress={() => resetPrompt('currentChange')} />
-            <Button title="Turn off PIN lock" secondary onPress={() => resetPrompt('currentDisable')} />
+            <Button title="Ganti PIN" onPress={() => resetPrompt('currentChange')} />
+            <Button title="Matikan kunci PIN" secondary onPress={() => resetPrompt('currentDisable')} />
           </>
         ) : (
-          <Button title="Turn on PIN lock" onPress={() => resetPrompt('enable')} />
+          <Button title="Nyalakan kunci PIN" onPress={() => resetPrompt('enable')} />
         )}
         <Text style={styles.hint}>
-          If you forget your PIN, you can use your phone screen lock or erase the app data.
+          Jika lupa PIN, Anda bisa memakai kunci layar ponsel atau menghapus data aplikasi.
         </Text>
       </ScrollView>
     </SafeAreaView>
@@ -806,8 +812,8 @@ export default function App() {
       applyPinRecord(stored);
       setSecurityReady(true);
     } catch (_) {
-      setSecurityError('Easy Sign could not read its security settings.');
-      Alert.alert('Security settings', 'Easy Sign could not read its security settings. Please try again.');
+      setSecurityError('Easy Sign tidak bisa membaca pengaturan keamanan.');
+      Alert.alert('Pengaturan keamanan', 'Easy Sign tidak bisa membaca pengaturan keamanan. Silakan coba lagi.');
     }
   }, [applyPinRecord]);
 
@@ -881,7 +887,7 @@ export default function App() {
     try {
       matched = await verifyPin(pin, current);
     } catch (_) {
-      Alert.alert('Security settings', 'Easy Sign could not check the PIN. Please try again.');
+      Alert.alert('Pengaturan keamanan', 'PIN tidak bisa diperiksa. Silakan coba lagi.');
       return { ok: false, reason: 'error', record: current };
     }
     if (!matched) {
@@ -890,7 +896,7 @@ export default function App() {
         applyPinRecord(updated);
         return { ok: false, reason: 'wrong', record: updated };
       } catch (_) {
-        Alert.alert('Security settings', 'Easy Sign could not save the PIN attempt. Please try again.');
+        Alert.alert('Pengaturan keamanan', 'Percobaan PIN tidak bisa dicatat. Silakan coba lagi.');
         return { ok: false, reason: 'error', record: current };
       }
     }
@@ -929,13 +935,13 @@ export default function App() {
     setPdfFile(null);
     setScreen('home');
     if (pinFailed) {
-      Alert.alert('Could not turn off the PIN', 'The PIN is still on. Please try again.');
+      Alert.alert('PIN tidak bisa dimatikan', 'PIN masih menyala. Silakan coba lagi.');
       return;
     }
     applyPinRecord(null);
     setUnlocked(true);
     if (signatureFailed) {
-      Alert.alert('Signature not erased', 'Your saved signature could not be deleted. Please try again.');
+      Alert.alert('Tanda tangan belum terhapus', 'Tanda tangan yang tersimpan tidak bisa dihapus. Silakan coba lagi.');
     }
   }, [applyPinRecord]);
 
@@ -955,7 +961,7 @@ export default function App() {
 
   const openPdf = async () => {
     if (!signature) {
-      Alert.alert('Signature needed', 'Set up your signature before signing a PDF.');
+      Alert.alert('Tanda tangan belum ada', 'Tambahkan tanda tangan Anda dulu sebelum menandatangani dokumen.');
       return;
     }
     try {
@@ -965,7 +971,7 @@ export default function App() {
       if (result.canceled || !result.assets?.[0]) return;
       setPdfFile(result.assets[0]);
       setScreen('sign');
-    } catch (e) { Alert.alert('Could not open PDF', String(e?.message || e)); }
+    } catch (_) { Alert.alert('Dokumen tidak bisa dibuka', 'Silakan coba lagi atau pilih PDF lain.'); }
   };
 
   if (!securityReady) return <StartupScreen error={securityError} onRetry={loadSecurity} />;
@@ -1020,18 +1026,17 @@ export default function App() {
 
   return (
     <SafeAreaView style={styles.safe}>
-      <StatusBar barStyle="dark-content" backgroundColor="#F7F9FC" />
       <ScreenHeader title="Easy Sign" />
       <ScrollView contentContainerStyle={styles.homeContent}>
         <View style={styles.previewBox}>
           {signature
-            ? <Image source={{ uri: `data:image/png;base64,${signature}` }} resizeMode="contain" style={styles.signaturePreview} />
-            : <Text style={styles.muted}>No signature saved yet</Text>}
+            ? <Image accessible accessibilityLabel="Tanda tangan Anda yang tersimpan" source={{ uri: `data:image/png;base64,${signature}` }} resizeMode="contain" style={styles.signaturePreview} />
+            : <Text style={styles.muted}>Belum ada tanda tangan</Text>}
         </View>
-        <Button title="Sign a document" onPress={openPdf} disabled={!signature} />
-        <Button title={signature ? 'Change my signature' : 'Set up my signature'} secondary onPress={() => setScreen('setup')} />
-        <Button title={pinOn ? 'PIN lock: On' : 'PIN lock: Off'} secondary onPress={() => setScreen('security')} />
-        <Text style={styles.hint}>Your saved signature stays on this device.</Text>
+        {signature ? <Button title="Tanda tangani dokumen" onPress={openPdf} /> : <Text style={styles.homeText}>Tambahkan tanda tangan Anda dulu. Cukup sekali saja.</Text>}
+        <Button title={signature ? 'Ganti tanda tangan' : 'Tambah tanda tangan'} secondary={!!signature} onPress={() => setScreen('setup')} />
+        <Button title={pinOn ? 'Kunci PIN: Menyala' : 'Kunci PIN: Mati'} secondary onPress={() => setScreen('security')} />
+        <Text style={styles.hint}>Tanda tangan Anda hanya disimpan di ponsel ini.</Text>
       </ScrollView>
     </SafeAreaView>
   );
@@ -1043,94 +1048,111 @@ function SetupScreen({ onBack, onSave, withSuspendedLock }) {
   const [mode, setMode] = useState(null);
   const [busy, setBusy] = useState(false);
   const [importSource, setImportSource] = useState(null);
+  const [imported, setImported] = useState(null); // { base64, width, height } waiting for the user's OK
   const signatureRef = useRef(null);
 
   const importPhoto = async () => {
     if (busy) return;
     try {
-      const result = await withSuspendedLock(() => DocumentPicker.getDocumentAsync({
-        type: 'image/*', copyToCacheDirectory: true, multiple: false,
-      }));
+      const result = await withSuspendedLock(() => ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'] }));
       if (result.canceled || !result.assets?.[0]) return;
       const asset = result.assets[0];
-      const mime = asset.mimeType && /^image\//.test(asset.mimeType) ? asset.mimeType : guessImageMime(asset.name || asset.uri);
-      const base64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.Base64 });
-      if (!base64) throw new Error('Could not read the selected image.');
+      const mime = asset.mimeType && /^image\//.test(asset.mimeType) ? asset.mimeType : guessImageMime(asset.fileName || asset.uri);
       setBusy(true);
-      setImportSource({ dataUri: `data:${mime};base64,${base64}`, mime });
-    } catch (e) {
+      const base64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.Base64 });
+      setImportSource({ dataUri: `data:${mime};base64,${base64}`, uri: asset.uri, mime });
+    } catch (_) {
       setBusy(false);
-      Alert.alert('Import failed', String(e?.message || e));
+      Alert.alert('Foto tidak bisa dibuka', 'Silakan coba lagi atau pilih foto lain.');
     }
   };
 
-  const handleImported = async ({ base64, width, height }) => {
+  const handleImported = (result) => {
     setImportSource(null);
-    try { await onSave(base64, { width, height }); }
-    catch (e) { setBusy(false); Alert.alert('Import failed', String(e?.message || e)); }
+    setBusy(false);
+    setImported(result);
   };
 
   const handleImportError = async (message) => {
     const request = importSource;
     setImportSource(null);
-    // PNGs must go through the canvas path (it keeps transparency); only other formats may fall back.
-    if (!request || request.mime === 'image/png') {
-      setBusy(false);
-      Alert.alert('Import failed', message);
-      return;
-    }
     try {
-      const converted = await ImageManipulator.manipulateAsync(request.dataUri, [], { format: ImageManipulator.SaveFormat.PNG, base64: true });
+      // PNGs must go through the canvas path (it keeps transparency); other formats get one retry as PNG.
+      if (!request || request.mime === 'image/png') throw new Error(message);
+      const converted = await ImageManipulator.manipulateAsync(request.uri, [], { format: ImageManipulator.SaveFormat.PNG, base64: true });
       if (!converted.base64) throw new Error(message);
-      await onSave(converted.base64, { width: converted.width, height: converted.height });
+      setImportSource({ dataUri: `data:image/png;base64,${converted.base64}`, uri: converted.uri, mime: 'image/png' });
     } catch (_) {
       setBusy(false);
-      Alert.alert('Import failed', message);
+      Alert.alert('Foto ini tidak bisa dipakai', message);
     }
   };
 
-  const handleSaveDrawn = async (dataUrl) => {
+  const save = async (data, size) => {
     setBusy(true);
-    try { await onSave(dataUrl); }
-    catch (e) { setBusy(false); Alert.alert('Could not save signature', String(e?.message || e)); }
+    try { await onSave(data, size); }
+    catch (_) { setBusy(false); Alert.alert('Tanda tangan tidak tersimpan', 'Silakan coba lagi.'); }
   };
+
+  if (imported) {
+    return (
+      <SafeAreaView style={styles.safe}>
+        <ScreenHeader title="Periksa tanda tangan" onBack={() => setImported(null)} />
+        <ScrollView contentContainerStyle={styles.setupContent}>
+          <Text style={styles.instructions}>Apakah tanda tangan Anda jelas dan lengkap? Kertas di foto sudah dihapus.</Text>
+          <View style={styles.previewBox}>
+            <Image accessible accessibilityLabel="Tanda tangan baru Anda" source={{ uri: `data:image/png;base64,${imported.base64}` }} resizeMode="contain" style={styles.signaturePreview} />
+          </View>
+          <Button title={busy ? 'Menyimpan…' : 'Ya, pakai ini'} onPress={() => save(imported.base64, imported)} disabled={busy} />
+          <Button title="Tidak, ulangi" secondary onPress={() => setImported(null)} disabled={busy} />
+        </ScrollView>
+      </SafeAreaView>
+    );
+  }
 
   if (mode === 'draw') {
     return (
       <SafeAreaView style={styles.safe}>
-        <ScreenHeader title="Draw your signature" onBack={() => setMode(null)} />
-        <Text style={styles.instructions}>Sign in the box below. Use Clear if you want to start again.</Text>
+        <ScreenHeader title="Gambar tanda tangan" onBack={() => setMode(null)} />
+        <Text style={[styles.instructions, styles.signInstructions]}>Tulis tanda tangan Anda di kotak putih dengan jari.</Text>
         <View style={styles.signaturePad}>
           <SignatureScreen
             ref={signatureRef}
-            onOK={handleSaveDrawn}
+            onOK={(data) => save(data)}
+            onEmpty={() => Alert.alert('Kotaknya masih kosong', 'Tulis tanda tangan Anda di kotak putih dulu.')}
+            minWidth={1.5}
+            maxWidth={4}
             autoClear={false}
             trimWhitespace
             descriptionText=""
-            clearText="Clear"
-            confirmText="Use signature"
-            webStyle={`.m-signature-pad { box-shadow: none; border: none; } .m-signature-pad--footer { padding: 8px; } body,html { width:100%; height:100%; }`}
+            webStyle={`.m-signature-pad { box-shadow: none; border: none; } .m-signature-pad--body { border: none; } .m-signature-pad--footer { display: none; } body,html { width:100%; height:100%; }`}
           />
         </View>
-        {busy ? <ActivityIndicator style={{ margin: 12 }} size="large" color={BLUE} /> : null}
+        <View style={styles.controls}>
+          <View style={styles.row}>
+            <Button title="Ulangi" secondary onPress={() => signatureRef.current?.clearSignature()} disabled={busy} />
+            <Button title={busy ? 'Menyimpan…' : 'Pakai ini'} onPress={() => signatureRef.current?.readSignature()} disabled={busy} />
+          </View>
+        </View>
       </SafeAreaView>
     );
   }
 
   return (
     <SafeAreaView style={styles.safe}>
-      <ScreenHeader title="My signature" onBack={onBack} />
-      <View style={styles.setupContent}>
-        <Text style={styles.instructions}>Create a reusable signature. For photo import, a PNG with a transparent background works best; transparency is kept.</Text>
-        <Button title="Use a PNG photo of my signature" onPress={importPhoto} disabled={busy} />
-        <Button title="Draw it on the screen" secondary onPress={() => setMode('draw')} disabled={busy} />
+      <ScreenHeader title="Tanda tangan saya" onBack={onBack} />
+      <ScrollView contentContainerStyle={styles.setupContent}>
+        <Text style={styles.instructions}>Bagaimana Anda ingin menambahkan tanda tangan?</Text>
+        <Button title="Gambar dengan jari" onPress={() => setMode('draw')} disabled={busy} />
+        <Button title="Pakai foto tanda tangan" secondary onPress={importPhoto} disabled={busy} />
+        <Text style={styles.instructions}>Untuk foto: tanda tangan di kertas putih polos dengan pulpen gelap, lalu foto dari dekat di tempat terang. Kertasnya dihapus otomatis.</Text>
         {busy ? (
           <View style={styles.busyRow}>
             <ActivityIndicator size="large" color={BLUE} />
-            <Text style={styles.muted}>Preparing your signature…</Text>
+            <Text style={styles.muted}>Menyiapkan tanda tangan…</Text>
           </View>
         ) : null}
-      </View>
+      </ScrollView>
       {importSource ? <ImageImportProcessor source={importSource} onDone={handleImported} onError={handleImportError} /> : null}
     </SafeAreaView>
   );
@@ -1139,14 +1161,14 @@ function SetupScreen({ onBack, onSave, withSuspendedLock }) {
 // ---------------------------------------------------------------- sign
 
 function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLock, deleteAfterShare }) {
-  const { width: screenWidth } = useWindowDimensions();
-  const pdfRef = useRef(null);
+  const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const [page, setPage] = useState(1);
-  const [pageCount, setPageCount] = useState(1);
   const [placement, setPlacement] = useState(null); // { page, x, y, width } — x/y = center, fractions of the page
   const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
   const [pdfDimensions, setPdfDimensions] = useState({ width: 595, height: 842 });
   const [pageSizes, setPageSizes] = useState(null);
+  const pageCount = pageSizes?.length || 1;
   const [previewLayout, setPreviewLayout] = useState({ width: screenWidth - 28, height: 520 });
   const pdfUri = file.uri;
   const aspect = signatureAspect > 0 ? signatureAspect : 3;
@@ -1156,7 +1178,7 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
     let active = true;
     FileSystem.readAsStringAsync(pdfUri, { encoding: FileSystem.EncodingType.Base64 })
       .then((b64) => PDFDocument.load(b64, { ignoreEncryption: true }))
-      .then((doc) => { if (active) setPageSizes(doc.getPages().map((p) => p.getSize())); })
+      .then((doc) => { if (active) setPageSizes(doc.getPages().map(getVisualPageSize)); })
       .catch(() => {});
     return () => { active = false; };
   }, [pdfUri]);
@@ -1179,50 +1201,64 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
   const pageRectRef = useRef(pageRect);
   const aspectRef = useRef(aspect);
   const dragStart = useRef(null);
+  const pageRef = useRef(page);
+  pageRef.current = page;
   placementRef.current = placement;
   pageRectRef.current = pageRect;
   aspectRef.current = aspect;
 
+  const place = (x, y) => {
+    setSaved(false);
+    setPlacement((prev) => clampPlacement(
+      { page: pageRef.current, x, y, width: prev?.width || DEFAULT_SIG_WIDTH }, pageRectRef.current, aspectRef.current,
+    ));
+  };
+
+  // Touch anywhere: the signature jumps to the finger and follows it.
+  // Touching the signature itself moves it without the jump.
   const panResponder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: () => true,
     onPanResponderTerminationRequest: () => false,
     onShouldBlockNativeResponder: () => true,
-    onPanResponderGrant: () => {
+    onPanResponderGrant: (event) => {
+      const rect = pageRectRef.current;
+      dragStart.current = null;
+      if (!rect.width || !rect.height) return;
+      const x = (event.nativeEvent.locationX - rect.x) / rect.width;
+      const y = (event.nativeEvent.locationY - rect.y) / rect.height;
       const p = placementRef.current;
-      dragStart.current = p ? { x: p.x, y: p.y } : null;
+      if (p && p.page === pageRef.current) {
+        const halfW = (p.width * rect.width) / 2;
+        const onSignature = Math.abs(x - p.x) * rect.width < halfW + TOUCH_SLOP
+          && Math.abs(y - p.y) * rect.height < halfW / aspectRef.current + TOUCH_SLOP;
+        if (onSignature) { dragStart.current = { x: p.x, y: p.y }; return; }
+      }
+      if (x < 0 || x > 1 || y < 0 || y > 1) return; // touched outside the page
+      dragStart.current = { x, y };
+      place(x, y);
     },
     onPanResponderMove: (_, g) => {
       const start = dragStart.current;
       const rect = pageRectRef.current;
-      if (!start || !rect.width || !rect.height) return;
-      const nx = start.x + g.dx / rect.width;
-      const ny = start.y + g.dy / rect.height;
-      setPlacement((prev) => (prev ? clampPlacement({ ...prev, x: nx, y: ny }, rect, aspectRef.current) : prev));
+      if (!start || (!g.dx && !g.dy)) return;
+      place(start.x + g.dx / rect.width, start.y + g.dy / rect.height);
     },
     onPanResponderRelease: () => { dragStart.current = null; },
     onPanResponderTerminate: () => { dragStart.current = null; },
   }), []);
 
-  const onPageTap = (event) => {
-    if (!pageRect.width || !pageRect.height) return;
-    const { locationX, locationY } = event.nativeEvent;
-    const x = (locationX - pageRect.x) / pageRect.width;
-    const y = (locationY - pageRect.y) / pageRect.height;
-    if (x < 0 || x > 1 || y < 0 || y > 1) return; // tapped outside the page
-    setPlacement((prev) => clampPlacement(
-      { page, x, y, width: prev && prev.page === page ? prev.width : DEFAULT_SIG_WIDTH },
-      pageRect,
-      aspect,
+  const nudge = (dx, dy) => place(placement.x + dx, placement.y + dy);
+
+  const resize = (delta) => {
+    setSaved(false);
+    setPlacement((prev) => (
+      prev ? clampPlacement({ ...prev, width: clamp(prev.width + delta, 0.1, 0.7) }, pageRect, aspect) : prev
     ));
   };
 
-  const resize = (delta) => setPlacement((prev) => (
-    prev ? clampPlacement({ ...prev, width: clamp(prev.width + delta, 0.1, 0.7) }, pageRect, aspect) : prev
-  ));
-
   const saveAndShare = async () => {
-    if (!placement) { Alert.alert('Place your signature', 'Tap the PDF preview where you want the signature to appear.'); return; }
+    if (!placement) { Alert.alert('Taruh tanda tangan', 'Sentuh halaman di tempat tanda tangan, atau tekan "Taruhkan untuk saya".'); return; }
     setBusy(true);
     let outUri = null;
     let shared = false;
@@ -1232,30 +1268,27 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
       const png = await pdfDoc.embedPng(signature);
       const target = pdfDoc.getPages()[placement.page - 1];
       if (!target) throw new Error('Could not find the selected PDF page.');
-      const { width, height } = target.getSize();
-      // True image aspect ratio -> no stretching.
-      let drawWidth = width * placement.width;
-      let drawHeight = drawWidth / aspect;
-      if (drawHeight > height) { drawHeight = height; drawWidth = drawHeight * aspect; }
-      if (drawWidth > width) { drawWidth = width; drawHeight = drawWidth / aspect; }
-      target.drawImage(png, {
-        x: clamp(placement.x * width - drawWidth / 2, 0, width - drawWidth),
-        y: clamp(height - placement.y * height - drawHeight / 2, 0, height - drawHeight),
-        width: drawWidth,
-        height: drawHeight,
-      });
+      const { angle, ...options } = getDrawOptions(target, placement, aspect);
+      target.drawImage(png, { ...options, rotate: degrees(angle) });
       const out = await pdfDoc.saveAsBase64({ dataUri: false });
       const safeName = (file.name || 'document.pdf').replace(/\.pdf$/i, '').replace(/[^a-z0-9_-]/gi, '_');
       outUri = `${FileSystem.cacheDirectory}${safeName}_signed.pdf`;
       await FileSystem.writeAsStringAsync(outUri, out, { encoding: FileSystem.EncodingType.Base64 });
       if (await Sharing.isAvailableAsync()) {
-        await withSuspendedLock(() => Sharing.shareAsync(outUri, { mimeType: 'application/pdf', dialogTitle: 'Share signed document' }));
+        await withSuspendedLock(() => Sharing.shareAsync(outUri, { mimeType: 'application/pdf', dialogTitle: 'Bagikan dokumen' }));
         shared = true;
+        setSaved(true);
+        Alert.alert('Dokumen sudah ditandatangani', 'Jika belum dikirim atau disimpan, pilih "Tetap di sini", lalu tekan "Simpan dan bagikan" lagi.', [
+          { text: 'Tetap di sini', style: 'cancel' },
+          { text: 'Ke halaman awal', onPress: onBack },
+        ]);
       } else {
-        Alert.alert('Saved', `Signed PDF saved to ${outUri}`);
+        Alert.alert('Tersimpan', `Dokumen disimpan di ${outUri}`);
       }
     } catch (e) {
-      Alert.alert('Could not sign PDF', String(e?.message || e));
+      Alert.alert('Dokumen tidak bisa ditandatangani', /encrypted/i.test(String(e?.message))
+        ? 'PDF ini dikunci, jadi tidak bisa ditandatangani. Mintalah salinan yang tidak dikunci kepada pengirimnya.'
+        : 'Silakan coba lagi atau pilih PDF lain.');
     } finally {
       setBusy(false);
       // With PIN lock on, do not leave the signed copy behind in the cache.
@@ -1268,8 +1301,15 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
   const changePage = (next) => {
     if (next < 1 || next > pageCount) return;
     setPage(next);
-    setPlacement(null);
-    pdfRef.current?.setPage?.(next);
+  };
+
+  const leave = () => {
+    if (busy) return;
+    if (!placement || saved) { onBack(); return; }
+    Alert.alert('Keluar tanpa menyimpan?', 'Tanda tangan Anda belum disimpan di dokumen ini.', [
+      { text: 'Tetap di sini', style: 'cancel' },
+      { text: 'Keluar', style: 'destructive', onPress: onBack },
+    ]);
   };
 
   const placed = placement && placement.page === page ? placement : null;
@@ -1284,75 +1324,90 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
     };
   })() : null;
 
+  let instruction = 'Sentuh halaman di tempat Anda ingin tanda tangan.';
+  if (placed) instruction = 'Geser tanda tangan dengan jari, atau pakai tombol di bawah.';
+  else if (placement) instruction = `Tanda tangan ada di halaman ${placement.page}. Sentuh di sini untuk memindahkannya.`;
+
   return (
     <SafeAreaView style={styles.safe}>
-      <ScreenHeader title={`Page ${page} of ${pageCount}`} onBack={onBack} />
-      <Text style={styles.instructions}>
-        {placed ? 'Drag the signature to move it. Use Bigger or Smaller to resize.' : 'Tap the PDF page where you want to place your signature.'}
-      </Text>
+      <ScreenHeader title={pageSizes ? `Halaman ${page} dari ${pageCount}` : 'Tanda tangani dokumen'} onBack={leave} />
+      <Text accessibilityLiveRegion="polite" style={[styles.instructions, styles.signInstructions]}>{instruction}</Text>
       <View style={styles.pdfFrame} onLayout={(e) => setPreviewLayout({ width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })}>
+        {/* singlePage: only the current page is drawn, so the overlay always matches it. */}
         <Pdf
-          ref={pdfRef}
+          key={`${previewLayout.width}x${previewLayout.height}`} // the native view does not refit when its size changes
           source={{ uri: pdfUri }}
+          page={page}
+          singlePage
           style={styles.pdf}
           fitPolicy={2}
-          enablePaging={false}
-          onLoadComplete={(numberOfPages, path, size) => {
-            setPageCount(numberOfPages);
-            if (size?.width && size?.height) setPdfDimensions(size);
-          }}
-          onPageChanged={(number) => { setPage(number); setPlacement(null); }}
-          onError={(error) => Alert.alert('PDF preview error', String(error))}
+          onLoadComplete={(_, path, size) => { if (size?.width && size?.height) setPdfDimensions(size); }}
+          onError={() => Alert.alert('Dokumen tidak bisa ditampilkan', 'Silakan kembali dan pilih PDF lain.')}
         />
-        <TouchableOpacity activeOpacity={1} style={StyleSheet.absoluteFill} onPress={onPageTap} />
         {overlay ? (
-          <View {...panResponder.panHandlers} style={[styles.placedSignature, overlay]}>
-            <Image
-              source={{ uri: `data:image/png;base64,${signature}` }}
-              resizeMode="contain"
-              pointerEvents="none"
-              style={styles.placedImage}
-            />
+          <View style={[styles.placedSignature, overlay]}>
+            <Image source={{ uri: `data:image/png;base64,${signature}` }} resizeMode="contain" style={styles.placedImage} />
           </View>
         ) : null}
+        <View {...panResponder.panHandlers} accessible accessibilityLabel={`Dokumen, halaman ${page} dari ${pageCount}`} style={StyleSheet.absoluteFill} />
       </View>
+      <ScrollView style={{ flexGrow: 0, maxHeight: screenHeight * 0.3 }} contentContainerStyle={styles.controls}>
+        {/* Fixed height, so the page does not shrink under the finger on the first touch. */}
+        <View style={styles.signTools}>
+          {placed ? (
+            <>
+              <View style={styles.row}>
+                <Button title="←" accessibilityLabel="Geser ke kiri" secondary onPress={() => nudge(-NUDGE, 0)} />
+                <Button title="↑" accessibilityLabel="Geser ke atas" secondary onPress={() => nudge(0, -NUDGE)} />
+                <Button title="↓" accessibilityLabel="Geser ke bawah" secondary onPress={() => nudge(0, NUDGE)} />
+                <Button title="→" accessibilityLabel="Geser ke kanan" secondary onPress={() => nudge(NUDGE, 0)} />
+              </View>
+              <View style={styles.row}>
+                <Button title="Kecilkan" secondary onPress={() => resize(-0.04)} />
+                <Button title="Besarkan" secondary onPress={() => resize(0.04)} />
+                <Button title="Hapus" secondary onPress={() => setPlacement(null)} />
+              </View>
+            </>
+          ) : (
+            <Button title="Taruhkan untuk saya" accessibilityLabel="Taruhkan tanda tangan di kanan bawah halaman ini" secondary onPress={() => place(0.75, 0.85)} />
+          )}
+        </View>
+        {pageCount > 1 ? (
+          <View style={styles.row}>
+            <Button title="Sebelumnya" secondary onPress={() => changePage(page - 1)} disabled={page <= 1} />
+            <Button title="Berikutnya" secondary onPress={() => changePage(page + 1)} disabled={page >= pageCount} />
+          </View>
+        ) : null}
+      </ScrollView>
       <View style={styles.controls}>
-        <View style={styles.row}>
-          <Button title="Back page" secondary onPress={() => changePage(page - 1)} disabled={page <= 1} />
-          <Button title="Next page" secondary onPress={() => changePage(page + 1)} disabled={page >= pageCount} />
-        </View>
-        <View style={styles.row}>
-          <Button title="Smaller" secondary onPress={() => resize(-0.04)} disabled={!placed} />
-          <Button title="Bigger" secondary onPress={() => resize(0.04)} disabled={!placed} />
-          <Button title="Remove" secondary onPress={() => setPlacement(null)} disabled={!placed} />
-        </View>
-        {busy ? <ActivityIndicator size="large" color={BLUE} style={{ marginVertical: 8 }} /> : null}
-        <Button title={busy ? 'Saving…' : 'Save and share'} onPress={saveAndShare} disabled={busy || !placement} />
+        <Button title={busy ? 'Menyimpan…' : 'Simpan dan bagikan'} onPress={saveAndShare} disabled={busy} />
       </View>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: '#F7F9FC', paddingTop: TOP_INSET },
+  safe: { flex: 1, backgroundColor: '#F7F9FC', paddingTop: TOP_INSET, paddingBottom: BOTTOM_INSET },
   header: { minHeight: 58, flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 18, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#D8DEE8' },
   headerTitle: { fontSize: 24, fontWeight: '700', color: '#132238', flex: 1 },
   back: { minWidth: 64, minHeight: 48, paddingHorizontal: 8, justifyContent: 'center', marginRight: 8 },
-  backText: { fontSize: 17, color: BLUE, fontWeight: '600' },
+  backText: { fontSize: 20, color: BLUE, fontWeight: '600' },
   homeContent: { padding: 20, gap: 16 },
   previewBox: { height: 160, borderWidth: 2, borderColor: '#687386', borderRadius: 16, backgroundColor: '#FFF', alignItems: 'center', justifyContent: 'center', padding: 12, marginBottom: 8 },
-  signaturePreview: { width: '100%', height: '100%' }, muted: { fontSize: 18, color: '#5B6677' },
-  button: { minHeight: 58, backgroundColor: BLUE, borderRadius: 14, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 14, paddingVertical: 12, flex: 1, marginBottom: 8 },
-  buttonText: { color: '#FFF', fontSize: 17, fontWeight: '700', textAlign: 'center' },
+  signaturePreview: { width: '100%', height: '100%' }, muted: { fontSize: 19, color: '#344256' },
+  button: { minHeight: 58, backgroundColor: BLUE, borderRadius: 14, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12, paddingVertical: 12, flexGrow: 1 },
+  buttonText: { color: '#FFF', fontSize: 20, fontWeight: '700', textAlign: 'center' },
   secondaryButton: { backgroundColor: '#FFF', borderWidth: 1.5, borderColor: BLUE }, secondaryButtonText: { color: BLUE }, disabledButton: { opacity: 0.4 },
-  hint: { textAlign: 'center', color: '#687386', fontSize: 14, marginTop: 4 },
-  setupContent: { padding: 20, gap: 12 }, instructions: { fontSize: 15, lineHeight: 22, color: '#344256', paddingHorizontal: 16, paddingVertical: 10 },
+  homeText: { fontSize: 20, lineHeight: 28, color: '#132238', textAlign: 'center' },
+  hint: { textAlign: 'center', color: '#344256', fontSize: 17, lineHeight: 24, marginTop: 4 },
+  setupContent: { padding: 20, gap: 14 }, instructions: { fontSize: 19, lineHeight: 27, color: '#132238' }, signInstructions: { paddingHorizontal: 16, paddingVertical: 8 },
   busyRow: { alignItems: 'center', gap: 8, marginTop: 8 },
-  signaturePad: { flex: 1, marginHorizontal: 14, marginBottom: 16, borderWidth: 1, borderColor: '#AAB4C3', borderRadius: 14, overflow: 'hidden', backgroundColor: '#FFF' },
+  signaturePad: { flex: 1, marginHorizontal: 14, marginBottom: 16, borderWidth: 2, borderColor: '#687386', borderRadius: 14, overflow: 'hidden', backgroundColor: '#FFF' },
   pdfFrame: { flex: 1, marginHorizontal: 14, marginVertical: 4, backgroundColor: '#E5E9F0', borderWidth: 1, borderColor: '#C8D0DC', overflow: 'hidden', position: 'relative' },
   pdf: { flex: 1, width: '100%', height: '100%' },
   placedSignature: { position: 'absolute', borderWidth: 2, borderColor: '#2D79D6' }, placedImage: { width: '100%', height: '100%' },
-  controls: { paddingHorizontal: 12, paddingTop: 6, paddingBottom: 8, gap: 4 }, row: { flexDirection: 'row', gap: 8 },
+  controls: { paddingHorizontal: 12, paddingTop: 4, paddingBottom: 4, gap: 8 }, row: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  signTools: { minHeight: 124, gap: 8 },
   hiddenProcessor: { position: 'absolute', left: -20, top: -20, width: 10, height: 10, opacity: 0.01, overflow: 'hidden' },
   hiddenWebView: { width: 10, height: 10 },
 
@@ -1369,7 +1424,7 @@ const styles = StyleSheet.create({
   pinDotFilled: { backgroundColor: BLUE },
   pinError: { minHeight: 26, fontSize: 17, lineHeight: 24, fontWeight: '600', color: DANGER, textAlign: 'center', marginBottom: 10, paddingHorizontal: 8 },
   keypad: { width: '100%', flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between' },
-  pinKey: { width: '31%', minHeight: 72, aspectRatio: 1.2, marginBottom: 12, borderRadius: 16, borderWidth: 2, borderColor: '#C8D0DC', backgroundColor: '#FFF', alignItems: 'center', justifyContent: 'center' },
+  pinKey: { width: '31%', minHeight: 72, aspectRatio: 1.2, marginBottom: 12, borderRadius: 16, borderWidth: 2, borderColor: '#687386', backgroundColor: '#FFF', alignItems: 'center', justifyContent: 'center' },
   pinKeyText: { fontSize: 30, fontWeight: '700', color: '#132238' },
   pinKeyDelete: { backgroundColor: '#E9EEF6' },
   pinKeyDeleteText: { fontSize: 19, fontWeight: '700', color: BLUE },
