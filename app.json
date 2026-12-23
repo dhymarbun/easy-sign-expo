@@ -8,6 +8,7 @@
     "newArchEnabled": false,
     "android": {
       "package": "com.dhymarbun.easysign",
+      "allowBackup": false,
       "permissions": [
         "READ_MEDIA_IMAGES"
       ]

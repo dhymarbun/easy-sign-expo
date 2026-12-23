@@ -7,7 +7,7 @@ This is a React Native rewrite of the supplied Flutter `main.dart`, intended for
 - Import a photo of a signature; the paper background is made transparent.
 - Pick and preview a PDF.
 - Choose a page, then touch or drag to place a signature (or use "Taruhkan untuk saya" and the arrow buttons); resize/remove it.
-- Embed the PNG into the PDF using `pdf-lib` and open the Android share sheet.
+- Embed the PNG into the PDF using `pdf-lib` then save it to the Download folder or open the Android share sheet.
 
 ## Important differences from the Flutter version
 - The PDF preview uses `react-native-pdf`, a native module. **Expo Go is not sufficient**; install/run a development build.

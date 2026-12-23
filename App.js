@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, AppState, BackHandler, Image, PanResponder, Platform, SafeAreaView, ScrollView, StatusBar,
+  ActivityIndicator, Alert, AppState, BackHandler, Image, PanResponder, PermissionsAndroid, Platform, SafeAreaView, ScrollView, StatusBar,
   StyleSheet, Text, TouchableOpacity, View, useWindowDimensions,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -13,6 +13,7 @@ import * as SecureStore from 'expo-secure-store';
 import * as Sharing from 'expo-sharing';
 import * as ImageManipulator from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
+import ReactNativeBlobUtil from 'react-native-blob-util';
 import Pdf from 'react-native-pdf';
 import SignatureScreen from 'react-native-signature-canvas';
 import { WebView } from 'react-native-webview';
@@ -310,6 +311,20 @@ async function deleteSignedPdfsFromCache() {
       FileSystem.deleteAsync(`${dir}${name}`, { idempotent: true }).catch(() => {})
     )));
   } catch (_) { /* cache cleanup is best effort */ }
+}
+
+// Copies a file into the phone's public Download folder.
+async function copyToDownloads(uri, name) {
+  if (Platform.Version >= 29) {
+    // Android adds "(1)" by itself when the name is already taken.
+    await ReactNativeBlobUtil.MediaCollection.copyToMediaStore({ name, parentFolder: '', mimeType: 'application/pdf' }, 'Download', uri);
+    return;
+  }
+  const granted = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE);
+  if (granted !== PermissionsAndroid.RESULTS.GRANTED) throw new Error('Storage permission denied.');
+  const uniqueName = name.replace(/\.pdf$/, `_${Date.now()}.pdf`); // never overwrite an older document
+  const { fs } = ReactNativeBlobUtil;
+  await fs.cp(uri.replace('file://', ''), `${fs.dirs.LegacyDownloadDir}/${uniqueName}`);
 }
 
 // ---------------------------------------------------------------- shared UI
@@ -1257,11 +1272,11 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
     ));
   };
 
-  const saveAndShare = async () => {
+  // Signs the PDF into the cache, then hands it to `deliver` (save or share).
+  const sign = async (deliver) => {
     if (!placement) { Alert.alert('Taruh tanda tangan', 'Sentuh halaman di tempat tanda tangan, atau tekan "Taruhkan untuk saya".'); return; }
     setBusy(true);
     let outUri = null;
-    let shared = false;
     try {
       const sourceBase64 = await FileSystem.readAsStringAsync(pdfUri, { encoding: FileSystem.EncodingType.Base64 });
       const pdfDoc = await PDFDocument.load(sourceBase64);
@@ -1272,19 +1287,10 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
       target.drawImage(png, { ...options, rotate: degrees(angle) });
       const out = await pdfDoc.saveAsBase64({ dataUri: false });
       const safeName = (file.name || 'document.pdf').replace(/\.pdf$/i, '').replace(/[^a-z0-9_-]/gi, '_');
-      outUri = `${FileSystem.cacheDirectory}${safeName}_signed.pdf`;
+      const name = `${safeName}_signed.pdf`;
+      outUri = `${FileSystem.cacheDirectory}${name}`;
       await FileSystem.writeAsStringAsync(outUri, out, { encoding: FileSystem.EncodingType.Base64 });
-      if (await Sharing.isAvailableAsync()) {
-        await withSuspendedLock(() => Sharing.shareAsync(outUri, { mimeType: 'application/pdf', dialogTitle: 'Bagikan dokumen' }));
-        shared = true;
-        setSaved(true);
-        Alert.alert('Dokumen sudah ditandatangani', 'Jika belum dikirim atau disimpan, pilih "Tetap di sini", lalu tekan "Simpan dan bagikan" lagi.', [
-          { text: 'Tetap di sini', style: 'cancel' },
-          { text: 'Ke halaman awal', onPress: onBack },
-        ]);
-      } else {
-        Alert.alert('Tersimpan', `Dokumen disimpan di ${outUri}`);
-      }
+      await deliver(outUri, name);
     } catch (e) {
       Alert.alert('Dokumen tidak bisa ditandatangani', /encrypted/i.test(String(e?.message))
         ? 'PDF ini dikunci, jadi tidak bisa ditandatangani. Mintalah salinan yang tidak dikunci kepada pengirimnya.'
@@ -1292,11 +1298,34 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
     } finally {
       setBusy(false);
       // With PIN lock on, do not leave the signed copy behind in the cache.
-      if (shared && deleteAfterShare && outUri) {
+      if (deleteAfterShare && outUri) {
         FileSystem.deleteAsync(outUri, { idempotent: true }).catch(() => {});
       }
     }
   };
+
+  const askWhatNext = (title, message) => {
+    setSaved(true);
+    Alert.alert(title, message, [
+      { text: 'Tetap di sini', style: 'cancel' },
+      { text: 'Ke halaman awal', onPress: onBack },
+    ]);
+  };
+
+  const saveToPhone = () => sign(async (uri, name) => {
+    try {
+      await withSuspendedLock(() => copyToDownloads(uri, name));
+    } catch (_) {
+      Alert.alert('Dokumen tidak tersimpan', 'Silakan coba lagi, atau tekan "Bagikan" untuk mengirimnya.');
+      return;
+    }
+    askWhatNext('Dokumen tersimpan', `Buka folder Download di ponsel Anda, lalu cari "${name.replace('.pdf', '')}".`);
+  });
+
+  const share = () => sign(async (uri) => {
+    await withSuspendedLock(() => Sharing.shareAsync(uri, { mimeType: 'application/pdf', dialogTitle: 'Bagikan dokumen' }));
+    askWhatNext('Dokumen sudah ditandatangani', 'Jika belum terkirim, pilih "Tetap di sini", lalu tekan "Bagikan" lagi atau "Simpan ke ponsel".');
+  });
 
   const changePage = (next) => {
     if (next < 1 || next > pageCount) return;
@@ -1380,7 +1409,10 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
         ) : null}
       </ScrollView>
       <View style={styles.controls}>
-        <Button title={busy ? 'Menyimpan…' : 'Simpan dan bagikan'} onPress={saveAndShare} disabled={busy} />
+        <View style={styles.row}>
+          {Platform.OS === 'android' ? <Button title={busy ? 'Menyiapkan…' : 'Simpan ke ponsel'} onPress={saveToPhone} disabled={busy} /> : null}
+          <Button title="Bagikan" secondary onPress={share} disabled={busy} />
+        </View>
       </View>
     </SafeAreaView>
   );
