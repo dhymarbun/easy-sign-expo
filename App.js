@@ -1178,7 +1178,9 @@ function SetupScreen({ onBack, onSave, withSuspendedLock }) {
 function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLock, deleteAfterShare }) {
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const [page, setPage] = useState(1);
-  const [placement, setPlacement] = useState(null); // { page, x, y, width } — x/y = center, fractions of the page
+  const [placements, setPlacements] = useState({}); // page number -> { x, y, width }; x/y = center, fractions of the page
+  const signedPages = Object.keys(placements); // integer keys, so always in page order
+  const placed = placements[page] || null;
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [pdfDimensions, setPdfDimensions] = useState({ width: 595, height: 842 });
@@ -1212,20 +1214,29 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
   }, [previewLayout, pdfDimensions, pageSizes, page]);
 
   // Refs so the (created-once) PanResponder always sees fresh values.
-  const placementRef = useRef(placement);
+  const placementRef = useRef(placed);
   const pageRectRef = useRef(pageRect);
   const aspectRef = useRef(aspect);
   const dragStart = useRef(null);
   const pageRef = useRef(page);
   pageRef.current = page;
-  placementRef.current = placement;
+  placementRef.current = placed;
   pageRectRef.current = pageRect;
   aspectRef.current = aspect;
 
-  const place = (x, y) => {
+  // Changes the signature on the current page only; null removes it.
+  const updatePlaced = (update) => {
+    const current = pageRef.current;
     setSaved(false);
-    setPlacement((prev) => clampPlacement(
-      { page: pageRef.current, x, y, width: prev?.width || DEFAULT_SIG_WIDTH }, pageRectRef.current, aspectRef.current,
+    setPlacements(({ [current]: prev, ...others }) => {
+      const next = update(prev);
+      return next ? { ...others, [current]: next } : others;
+    });
+  };
+
+  const place = (x, y) => {
+    updatePlaced((prev) => clampPlacement(
+      { x, y, width: prev?.width || DEFAULT_SIG_WIDTH }, pageRectRef.current, aspectRef.current,
     ));
   };
 
@@ -1243,7 +1254,7 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
       const x = (event.nativeEvent.locationX - rect.x) / rect.width;
       const y = (event.nativeEvent.locationY - rect.y) / rect.height;
       const p = placementRef.current;
-      if (p && p.page === pageRef.current) {
+      if (p) {
         const halfW = (p.width * rect.width) / 2;
         const onSignature = Math.abs(x - p.x) * rect.width < halfW + TOUCH_SLOP
           && Math.abs(y - p.y) * rect.height < halfW / aspectRef.current + TOUCH_SLOP;
@@ -1263,28 +1274,29 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
     onPanResponderTerminate: () => { dragStart.current = null; },
   }), []);
 
-  const nudge = (dx, dy) => place(placement.x + dx, placement.y + dy);
+  const nudge = (dx, dy) => place(placed.x + dx, placed.y + dy);
 
   const resize = (delta) => {
-    setSaved(false);
-    setPlacement((prev) => (
+    updatePlaced((prev) => (
       prev ? clampPlacement({ ...prev, width: clamp(prev.width + delta, 0.1, 0.7) }, pageRect, aspect) : prev
     ));
   };
 
   // Signs the PDF into the cache, then hands it to `deliver` (save or share).
   const sign = async (deliver) => {
-    if (!placement) { Alert.alert('Taruh tanda tangan', 'Sentuh halaman di tempat tanda tangan, atau tekan "Taruhkan untuk saya".'); return; }
+    if (!signedPages.length) { Alert.alert('Taruh tanda tangan', 'Sentuh halaman di tempat tanda tangan, atau tekan "Taruhkan untuk saya".'); return; }
     setBusy(true);
     let outUri = null;
     try {
       const sourceBase64 = await FileSystem.readAsStringAsync(pdfUri, { encoding: FileSystem.EncodingType.Base64 });
       const pdfDoc = await PDFDocument.load(sourceBase64);
       const png = await pdfDoc.embedPng(signature);
-      const target = pdfDoc.getPages()[placement.page - 1];
-      if (!target) throw new Error('Could not find the selected PDF page.');
-      const { angle, ...options } = getDrawOptions(target, placement, aspect);
-      target.drawImage(png, { ...options, rotate: degrees(angle) });
+      const pages = pdfDoc.getPages();
+      signedPages.forEach((number) => {
+        const target = pages[number - 1];
+        const { angle, ...options } = getDrawOptions(target, placements[number], aspect);
+        target.drawImage(png, { ...options, rotate: degrees(angle) });
+      });
       const out = await pdfDoc.saveAsBase64({ dataUri: false });
       const safeName = (file.name || 'document.pdf').replace(/\.pdf$/i, '').replace(/[^a-z0-9_-]/gi, '_');
       const name = `${safeName}_signed.pdf`;
@@ -1334,14 +1346,13 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
 
   const leave = () => {
     if (busy) return;
-    if (!placement || saved) { onBack(); return; }
+    if (!signedPages.length || saved) { onBack(); return; }
     Alert.alert('Keluar tanpa menyimpan?', 'Tanda tangan Anda belum disimpan di dokumen ini.', [
       { text: 'Tetap di sini', style: 'cancel' },
       { text: 'Keluar', style: 'destructive', onPress: onBack },
     ]);
   };
 
-  const placed = placement && placement.page === page ? placement : null;
   const overlay = placed ? (() => {
     const w = pageRect.width * placed.width;
     const h = w / aspect;
@@ -1355,7 +1366,7 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
 
   let instruction = 'Sentuh halaman di tempat Anda ingin tanda tangan.';
   if (placed) instruction = 'Geser tanda tangan dengan jari, atau pakai tombol di bawah.';
-  else if (placement) instruction = `Tanda tangan ada di halaman ${placement.page}. Sentuh di sini untuk memindahkannya.`;
+  else if (signedPages.length) instruction = `Sudah ada di halaman ${signedPages.join(', ')}. Sentuh halaman ini untuk menambah.`;
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -1394,7 +1405,7 @@ function SignScreen({ file, signature, signatureAspect, onBack, withSuspendedLoc
               <View style={styles.row}>
                 <Button title="Kecilkan" secondary onPress={() => resize(-0.04)} />
                 <Button title="Besarkan" secondary onPress={() => resize(0.04)} />
-                <Button title="Hapus" secondary onPress={() => setPlacement(null)} />
+                <Button title="Hapus" secondary onPress={() => updatePlaced(() => null)} />
               </View>
             </>
           ) : (

@@ -9,8 +9,13 @@
     "android": {
       "package": "com.dhymarbun.easysign",
       "allowBackup": false,
-      "permissions": [
-        "READ_MEDIA_IMAGES"
+      "blockedPermissions": [
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.VIBRATE"
       ]
     },
     "plugins": [
